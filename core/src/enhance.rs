@@ -368,7 +368,11 @@ where
                     txid_reqs.push((txid, false));
                 }
                 TransactionDataRequest::Enhancement(txid) => {
-                    txid_reqs.push((txid, true));
+                    // A transaction this build cannot parse stays queued in the wallet DB;
+                    // fetching it again in this pass would only fail the same way.
+                    if !skipped_keys.contains(&unparsed_key(&txid)) {
+                        txid_reqs.push((txid, true));
+                    }
                 }
                 TransactionDataRequest::TransactionsInvolvingAddress(tia) => {
                     address_reqs.push(tia);
@@ -416,6 +420,7 @@ where
                 &network,
                 &mut stats,
                 progress.as_deref(),
+                skipped_keys,
             ) {
                 Ok(()) => {}
                 Err(e) if e.is_transient() => {
@@ -449,6 +454,12 @@ where
         // ── Phase 2: serial address-window requests ────────────────────────────
         let address_started = std::time::Instant::now();
         for tia in address_reqs {
+            // An address whose answer held an unreadable transaction earlier in this pass is
+            // still unchecked in the wallet DB; asking again in this pass changes nothing.
+            let unreadable_key = format!("{}:unreadable", tia.address().encode(&network));
+            if skipped_keys.contains(&unreadable_key) {
+                continue;
+            }
             // Skip guards first: a skipped request needs no connection, and over Tor each
             // isolated connection costs a fresh circuit (seconds) for nothing.
             let Some(block_range_end) =
@@ -477,7 +488,7 @@ where
                 }
                 None => grpc::current_ohttp_health_route(),
             };
-            grpc::with_ohttp_health_route(
+            let checked = grpc::with_ohttp_health_route(
                 route,
                 address_client.call(async |client| {
                     apply_address_request(
@@ -493,6 +504,9 @@ where
                 }),
             )
             .await?;
+            if !checked {
+                skipped_keys.insert(unreadable_key);
+            }
         }
         stats.address += address_started.elapsed();
 
@@ -515,6 +529,11 @@ where
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
+/// The `skipped_keys` entry of a transaction that failed to parse in this pass.
+fn unparsed_key(txid: &zcash_primitives::transaction::TxId) -> String {
+    format!("unparsed:{txid}")
+}
+
 /// Apply the result of a `GetTransaction` fetch for one `GetStatus` or `Enhancement` request.
 /// Returns `Err` when the fetch failed or when the DB write failed: the caller distinguishes
 /// transient errors (leave un-enhanced, retry next pass) from non-transient (propagate).
@@ -526,6 +545,7 @@ fn apply_txid_fetch(
     network: &crate::network::SlipstreamNetwork,
     stats: &mut EnhanceStats,
     progress: Option<&Progress>,
+    skipped_keys: &mut HashSet<String>,
 ) -> Result<(), SlipstreamError> {
     match fetched {
         Err(err) => {
@@ -567,9 +587,22 @@ fn apply_txid_fetch(
                 // only the v4 signature hash reads it. Nothing signs a transaction parsed
                 // here, so the placeholder branch id never reaches a v4 signature hash.
                 // The txid and trial decryption do not depend on it.
-                let tx =
-                    Transaction::read(&raw.data[..], zcash_protocol::consensus::BranchId::Sapling)
-                        .map_err(|e| SlipstreamError::Wallet(format!("tx parse: {e}")))?;
+                // A transaction in a format this build does not read (a ZIP 248 v7
+                // transaction, for one) is left un-enhanced instead of failing the pass:
+                // balances come from compact blocks, and a later build that reads the
+                // format finds the request still queued.
+                let tx = match Transaction::read(
+                    &raw.data[..],
+                    zcash_protocol::consensus::BranchId::Sapling,
+                ) {
+                    Ok(tx) => tx,
+                    Err(e) => {
+                        if skipped_keys.insert(unparsed_key(&txid)) {
+                            warn!(%txid, %e, "tx parse failed — left un-enhanced");
+                        }
+                        return Ok(());
+                    }
+                };
                 decrypt_and_store_transaction(network, session.db_mut(), &tx, mined_height)
                     .map_err(|e| SlipstreamError::Wallet(format!("decrypt_and_store: {e}")))?;
                 stats.txs_stored += 1;
@@ -728,7 +761,7 @@ async fn apply_address_request(
     block_range_end: BlockHeight,
     stats: &mut EnhanceStats,
     progress: Option<&Progress>,
-) -> Result<(), SlipstreamError> {
+) -> Result<bool, SlipstreamError> {
     // Build the gRPC filter: range is [start, end - 1] inclusive
     // (lightwalletd's GetTaddressTxids takes a closed range; block_range_end is exclusive
     // per the TransactionsInvolvingAddress contract, matching Swift's `blockRangeEnd - 1`).
@@ -766,6 +799,9 @@ async fn apply_address_request(
     let tx_status_filter = tia.tx_status_filter().clone();
     let block_range_end_for_notify = block_range_end;
 
+    // Transactions of this answer that this build could not read.
+    let mut unreadable = 0u32;
+
     for raw in &raw_txs {
         // Mined-height rule (same as txid fetches above).
         let mined_height: Option<BlockHeight> =
@@ -785,8 +821,18 @@ async fn apply_address_request(
         }
 
         // Placeholder branch id — harmless, see `apply_txid_fetch`.
-        let tx = Transaction::read(&raw.data[..], zcash_protocol::consensus::BranchId::Sapling)
-            .map_err(|e| SlipstreamError::Wallet(format!("tx parse (taddr): {e}")))?;
+        // Unreadable format: skip this transaction, keep the rest of the answer.
+        let tx = match Transaction::read(
+            &raw.data[..],
+            zcash_protocol::consensus::BranchId::Sapling,
+        ) {
+            Ok(tx) => tx,
+            Err(e) => {
+                warn!(%e, "tx parse (taddr) failed — skipping entry");
+                unreadable += 1;
+                continue;
+            }
+        };
         decrypt_and_store_transaction(network, session.db_mut(), &tx, mined_height)
             .map_err(|e| SlipstreamError::Wallet(format!("decrypt_and_store (taddr): {e}")))?;
         stats.txs_stored += 1;
@@ -794,6 +840,16 @@ async fn apply_address_request(
             p.add_enhanced(1);
             p.bump_tx_set_version(); // [E-4] a wallet tx was stored/updated
         }
+    }
+
+    // An answer with an unreadable transaction leaves the range unchecked: the wallet keeps
+    // asking for it, so a build that reads the format records what this one skipped.
+    if unreadable > 0 {
+        warn!(
+            unreadable,
+            "address range left unchecked: it holds transactions this build cannot read"
+        );
+        return Ok(false);
     }
 
     // Notify the wallet backend that the address check has completed.
@@ -806,7 +862,7 @@ async fn apply_address_request(
         .notify_address_checked(tia, as_of)
         .map_err(|e| SlipstreamError::Wallet(format!("notify_address_checked: {e}")))?;
 
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -914,6 +970,42 @@ mod tests {
             &dir.path().join("data.db"),
         )
         .expect("open")
+    }
+
+    /// A fetched transaction in a format this build does not read is left un-enhanced: the
+    /// apply succeeds, nothing is stored, and the txid is remembered so that the same pass
+    /// does not fetch it again.
+    #[test]
+    fn unparseable_transaction_is_left_unenhanced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = fresh_wallet(&dir);
+        let txid = zcash_primitives::transaction::TxId::from_bytes([7u8; 32]);
+        // The header of a ZIP 248 v7 transaction: version 7 with the overwintered flag,
+        // then the v7 version group id 0x8787A320.
+        let raw = zcash_client_backend::proto::service::RawTransaction {
+            data: vec![0x07, 0x00, 0x00, 0x80, 0x20, 0xA3, 0x87, 0x87],
+            height: 3_700_000,
+        };
+        let mut stats = EnhanceStats::default();
+        let mut skipped_keys = HashSet::new();
+
+        for _ in 0..2 {
+            apply_txid_fetch(
+                &mut session,
+                txid,
+                true,
+                Ok(Some(raw.clone())),
+                &crate::network::SlipstreamNetwork::MAIN,
+                &mut stats,
+                None,
+                &mut skipped_keys,
+            )
+            .expect("an unreadable transaction does not fail the pass");
+        }
+
+        assert_eq!(stats.txs_stored, 0);
+        assert_eq!(skipped_keys.len(), 1);
+        assert!(skipped_keys.contains(&unparsed_key(&txid)));
     }
 
     /// With no transaction data requests, the run returns at once and never opens its
