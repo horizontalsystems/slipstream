@@ -979,6 +979,16 @@ mod tests {
     fn unparseable_transaction_is_left_unenhanced() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut session = fresh_wallet(&dir);
+        session.update_chain_tip(3_700_000).expect("chain tip");
+        // Queue an enhancement of one transaction (query type 1), as a scan does for each
+        // transaction it finds.
+        rusqlite::Connection::open(dir.path().join("data.db"))
+            .expect("side connection")
+            .execute(
+                "INSERT INTO tx_retrieval_queue (txid, query_type) VALUES (?1, 1)",
+                rusqlite::params![&[7u8; 32][..]],
+            )
+            .expect("queue an enhancement");
         let txid = zcash_primitives::transaction::TxId::from_bytes([7u8; 32]);
         // The header of a ZIP 248 v7 transaction: version 7 with the overwintered flag,
         // then the v7 version group id 0x8787A320.
@@ -1006,6 +1016,18 @@ mod tests {
         assert_eq!(stats.txs_stored, 0);
         assert_eq!(skipped_keys.len(), 1);
         assert!(skipped_keys.contains(&unparsed_key(&txid)));
+
+        // The next sync must be able to retry after upgrading the transaction parser.
+        drop(session);
+        let mut reopened = fresh_wallet(&dir);
+        let requests = reopened
+            .db_mut()
+            .transaction_data_requests()
+            .expect("requests after reopening the wallet");
+        assert!(matches!(
+            requests.as_slice(),
+            [TransactionDataRequest::Enhancement(id)] if *id == txid
+        ));
     }
 
     /// With no transaction data requests, the run returns at once and never opens its
